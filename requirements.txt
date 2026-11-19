@@ -2,3 +2,7 @@ fastapi
 uvicorn[standard]
 psutil
 httpx
+SQLAlchemy>=2.0,<2.1
+alembic>=1.14,<1.15
+psycopg2-binary>=2.9.9,<3
+python-dotenv>=1.0,<1.1
