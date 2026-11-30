@@ -1,36 +1,31 @@
-from datetime import datetime, timezone
-from uuid import UUID, uuid4
+from __future__ import annotations
 
-from fastapi import FastAPI, status
-from pydantic import BaseModel, Field
+from fastapi import FastAPI, HTTPException, status
+from sqlalchemy import select, text
+from sqlalchemy.exc import SQLAlchemyError
+from uuid import uuid4
+
+from app.db import SessionLocal
+from app.models import MeasurementRecord
+from app.schemas import Measurement, MeasurementCreate
+
 
 app = FastAPI(
     title="devops-metrics API",
     description="Collect and retrieve computer performance measurements.",
-    version="0.1.0",
+    version="0.2.0",
 )
 
-# Data Schema
-class MeasurementCreate(BaseModel):
-    """A CPU and memory reading submitted by a collector."""
 
-    host_id: str = Field(min_length=1, examples=["my-pc"])
-    cpu_percent: float = Field(ge=0, le=100, examples=[23.5])
-    memory_percent: float = Field(ge=0, le=100, examples=[61.2])
-    collected_at: datetime = Field(
-        default_factory=lambda: datetime.now(timezone.utc),
-        description="When the measurement was collected.",
+def to_response(record: MeasurementRecord) -> Measurement:
+    """Map the database hostname column back to the collector's host_id field."""
+    return Measurement(
+        id=record.id,
+        host_id=record.hostname,
+        cpu_percent=record.cpu_percent,
+        memory_percent=record.memory_percent,
+        collected_at=record.collected_at,
     )
-
-
-class Measurement(MeasurementCreate):
-    """A submitted measurement with an API-generated ID."""
-
-    id: UUID
-
-
-# Temporary storage for Day 2. Postgres will replace this on Day 4.
-_measurements: list[Measurement] = []
 
 
 @app.get("/health", tags=["health"], summary="Check that the API is running")
@@ -41,7 +36,15 @@ def health_check() -> dict[str, str]:
 
 @app.get("/ready", tags=["health"], summary="Check whether the API is ready")
 def readiness_check() -> dict[str, str]:
-    """For now, report ready; update this to check Postgres on Day 4."""
+    """Report ready only when PostgreSQL accepts a query."""
+    try:
+        with SessionLocal() as session:
+            session.execute(text("SELECT 1"))
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database is unavailable",
+        ) from exc
     return {"status": "ready"}
 
 
@@ -53,18 +56,32 @@ def readiness_check() -> dict[str, str]:
     summary="Submit a computer performance measurement",
 )
 def create_measurement(payload: MeasurementCreate) -> Measurement:
-    """Validate and temporarily store one measurement."""
-    measurement = Measurement(id=uuid4(), **payload.model_dump())
-    _measurements.append(measurement)
-    return measurement
+    """Persist one measurement and return the stored row."""
+    record = MeasurementRecord(
+        id=uuid4(),
+        hostname=payload.host_id,
+        cpu_percent=payload.cpu_percent,
+        memory_percent=payload.memory_percent,
+        collected_at=payload.collected_at,
+    )
+    with SessionLocal() as session:
+        session.add(record)
+        session.commit()
+        session.refresh(record)
+        return to_response(record)
 
 
 @app.get(
     "/measurements",
     response_model=list[Measurement],
     tags=["measurements"],
-    summary="List submitted measurements",
+    summary="List persisted measurements",
 )
 def list_measurements() -> list[Measurement]:
-    """Return measurements received since the API started."""
-    return _measurements
+    """Return all persisted measurements, oldest first."""
+    with SessionLocal() as session:
+        statement = select(MeasurementRecord).order_by(
+            MeasurementRecord.collected_at, MeasurementRecord.id
+        )
+        records = session.scalars(statement).all()
+        return [to_response(record) for record in records]
