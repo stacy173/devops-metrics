@@ -1,106 +1,122 @@
 # devops-metrics
 
-A hands-on DevOps learning project. A Windows collector reads its host's CPU and memory usage, then submits a reading to a FastAPI service running in an Ubuntu VirtualBox VM. The API stores measurements in PostgreSQL, which runs in a Docker container in the VM.
+A hands-on DevOps learning project. A collector reads CPU and memory usage from a computer and submits measurements to a FastAPI service. The API stores measurements in PostgreSQL.
 
-## Current architecture
+## Project layout
 
-- `collector/` runs on Windows and sends the host's `host_id`, CPU percentage, memory percentage, and timezone-aware collection time.
-- `app/` runs in the VM. `/health` checks process liveness; `/ready` checks PostgreSQL connectivity; `POST /measurements` persists a row; `GET /measurements` returns persisted rows.
-- PostgreSQL is reached through the port published by the `devops-postgres` container. The port inside the container is 5432; the VM's published port must be checked rather than assumed.
-- Alembic owns schema changes. The app does not create tables at startup.
-- `/metrics`, when added later, will expose API telemetry for Prometheus. It is separate from host measurements.
+- `app/` contains the FastAPI service and SQLAlchemy database models.
+- `collector/` contains a one-shot collector that sends one reading to the API.
+- `migrations/` contains Alembic schema migrations. The API does not create tables automatically.
+- `compose.yaml` starts the API and PostgreSQL for local development.
 
-The collector's `host_id` field is preserved in the API. In PostgreSQL it is stored in the `hostname` column and mapped back to `host_id` in API responses.
+The API exposes `/health` for process health, `/ready` for database connectivity, `POST /measurements` to store a measurement, and `GET /measurements` to list stored measurements. The collector's `host_id` is stored in PostgreSQL as `hostname` and mapped back in API responses.
 
-## Configure the VM
+## Run with Docker Compose
 
-Run these commands in the VM from the repository root. Activate the project's virtual environment first. Check the interpreter actually used by that environment; Ubuntu's system Python version does not determine the venv's version:
+Requirements: Docker Engine and the Docker Compose plugin.
+
+Create a private environment file from the example, then start the services:
 
 ```sh
+cp .env.example .env
+chmod 600 .env
+docker compose up --build -d
+```
+
+The Compose Postgres service currently uses the local development settings `devops_metrics` / `devops` / `devops_local`. Keep `DB_NAME`, `DB_USER`, and `DB_PASSWORD` in `.env` matched to those settings. Compose overrides `DB_HOST` and `DB_PORT` for the API container to `db:5432`; from the VM itself, `.env` uses `127.0.0.1:5432` to reach the published database port.
+
+Apply the schema migration once:
+
+```sh
+docker compose exec api alembic upgrade head
+```
+
+The API image contains the Alembic configuration and migration files. The migration creates the `measurements` table; it does not erase the database volume. The named `postgres_data` volume retains data across container stops and VM restarts. Avoid `docker compose down -v` unless you intentionally want to delete that volume.
+
+Check service state and endpoints:
+
+```sh
+docker compose ps
+curl -i http://localhost:8000/health
+curl -i http://localhost:8000/ready
+```
+
+`/health` checks that the API process responds. `/ready` checks that it can query PostgreSQL. Try creating and listing a measurement:
+
+```sh
+curl -i -X POST http://localhost:8000/measurements \
+  -H 'Content-Type: application/json' \
+  -d '{"host_id":"manual-check","cpu_percent":12.5,"memory_percent":47.0}'
+curl -i http://localhost:8000/measurements
+```
+
+To stop the services while retaining database data:
+
+```sh
+docker compose down
+```
+
+The API listens on port 8000 and Postgres is published on port 5432. To reach the API from another computer, use the VM's reachable IP, for example `http://<VM-IP>:8000/docs`, and allow TCP port 8000 through the VM/network firewall as needed.
+
+The API container runs as the unprivileged `app` user. Confirm it with:
+
+```sh
+docker compose exec api id
+```
+
+## Run the API directly with Python
+
+Requirements: Python and pip. Start the Compose database first, and make sure `.env` uses `DB_HOST=127.0.0.1` and `DB_PORT=5432` for a database published on the default local port.
+
+Create and activate a virtual environment from the repository root:
+
+```sh
+python -m venv .venv
 source .venv/bin/activate
-python --version
 python -m pip install -r requirements.txt
 ```
 
-Find the host port currently published for PostgreSQL:
+On Windows PowerShell, activate it with:
 
-```sh
-docker port devops-postgres 5432/tcp
+```powershell
+.\.venv\Scripts\Activate.ps1
 ```
 
-Use the port shown on the left side of the container mapping (for example, `5433` in `0.0.0.0:5433`). Do not change or remove the existing container or volume as part of this setup.
-
-Create the private `.env` in the VM. The script below asks for the published port and prompts for the existing database password without echoing it. It writes `.env` with owner-only permissions. Run it from the repository root:
-
-```sh
-python - <<'PY'
-from getpass import getpass
-from pathlib import Path
-import os
-from dotenv import set_key
-
-port = input("Published PostgreSQL port from docker port: ").strip()
-if not port.isdigit():
-    raise SystemExit("Enter the published numeric VM port, such as 5433")
-password = getpass("PostgreSQL password (input is hidden): ")
-example = Path(".env.example").read_text()
-contents = example.replace("REPLACE_WITH_PUBLISHED_VM_PORT", port)
-env_file = Path(".env")
-if env_file.exists():
-    raise SystemExit(".env already exists; leaving it untouched")
-env_file.write_text(contents)
-set_key(str(env_file), "DB_PASSWORD", password, quote_mode="always")
-os.chmod(env_file, 0o600)
-print("Wrote private .env with owner-only permissions")
-PY
-```
-
-`.env` is ignored by Git. Keep it in the VM; only `.env.example` belongs in the branch.
-
-## Apply the schema and start the API
-
-From the repository root with the same venv active:
+Apply migrations and start Uvicorn:
 
 ```sh
 alembic upgrade head
-python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
+python -m uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
-The first command creates the `measurements` table through the checked-in migration. It does not delete Docker data. If a `measurements` table already exists in this database, inspect and back it up before applying the migration rather than dropping it.
+Open <http://localhost:8000/docs> for interactive API documentation. `0.0.0.0` lets another computer, such as the Windows collector, reach the service through the VM's network address.
 
-`0.0.0.0` lets the Windows collector reach the VM. Find the VM address with `hostname -I`, then set the collector URL in Windows PowerShell:
+## Run the collector
+
+The collector sends one sample and exits. From Windows PowerShell, set the API URL to the VM's reachable address and run it from the repository root:
 
 ```powershell
 $env:API_URL = "http://<VM-IP>:8000/measurements"
 python -m collector.main
 ```
 
-Allow TCP port 8000 through the VM's firewall/network configuration if needed. The API docs are at `http://<VM-IP>:8000/docs`.
-
-## Verify persistence across an API restart
-
-In another VM terminal, submit a sample and note its returned ID:
+From Bash on the VM, use Bash syntax and the VM's local API address:
 
 ```sh
-curl -sS -X POST http://127.0.0.1:8000/measurements \
-  -H 'Content-Type: application/json' \
-  -d '{"host_id":"manual-check","cpu_percent":12.5,"memory_percent":47.0,"collected_at":"2026-11-19T12:00:00Z"}'
-curl -sS http://127.0.0.1:8000/measurements
+API_URL="http://127.0.0.1:8000/measurements" python -m collector.main
 ```
 
-Stop and restart Uvicorn, then run the GET command again. The submitted row should still appear with the same ID. Also check `http://127.0.0.1:8000/ready`; it returns `503` when PostgreSQL cannot be reached.
+## Run tests
 
-## Design files
+Install the development requirements and run the API tests:
 
-- `app/schemas.py` defines the Pydantic request and response contract, including percentage and timezone validation.
-- `app/models.py` defines the SQLAlchemy table mapping and database constraints.
-- `app/db.py` loads the VM's private settings, builds a safely escaped PostgreSQL URL, and provides the engine and sessions.
-- `app/main.py` implements the API routes and maps database rows to the existing collector response fields.
-- `migrations/` and `alembic.ini` define the Alembic migration workflow.
-- `.env.example` documents required settings with placeholders. It contains no real secret.
+```sh
+python -m pip install -r requirements-dev.txt
+python -m pytest
+```
 
-## Later learning goals
+The tests cover health/readiness responses, measurement creation and listing, and request validation. They use an in-memory fake database session; the Compose instructions above provide the separate check against a real PostgreSQL instance.
 
-- Add a separate `/metrics` endpoint for API telemetry and configure Prometheus to scrape it.
-- Add Docker Compose, GitHub Actions, container publishing, and later Kubernetes/Helm/Argo CD deployment exercises.
-- Document operational decisions and recovery steps.
+## Private configuration
+
+`.env` is ignored by Git. It contains local database settings and should stay on your machine or VM. `.env.example` contains only the development defaults used by Compose. Do not commit passwords for non-local databases.
